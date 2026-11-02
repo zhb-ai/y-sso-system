@@ -3,6 +3,7 @@
 部门树沿用 GET /api/v1/org/dept/tree，本模块只组员工行：
 企微 userid、登录名、在离职、职位、全部任职部门（含 external_dept_id）。
 不包含身份证号，也不返回密码。
+按企微 userid 刷新时，先读企业微信该成员，再按读取结果更新本库员工。
 """
 
 from __future__ import annotations
@@ -271,6 +272,48 @@ def ensure_employee_for_sync(
     return EnsuredSyncEmployee(
         record=_record_for_employee(org_models, employee, org_rel),
         existed=False,
+    )
+
+
+def refresh_employee_from_wecom(
+    org_models,
+    *,
+    org_id: int,
+    enterprise_wechat_user_id: str,
+) -> EnsuredSyncEmployee:
+    """让本系统从企业微信读取该账号，按读取结果更新员工，再返回同步行。
+
+    读到成员时更新员工、部门和雇佣状态。
+    企业微信已没有该成员时，按删除结果更新本组织里已有的这名员工。
+    不在这里写下游系统。
+    """
+    userid = _text(enterprise_wechat_user_id)
+    if userid is None:
+        raise ValueError("enterprise_wechat_user_id 不能为空")
+
+    organization = org_models.Organization.get(org_id)
+    if organization is None:
+        raise ValueError(f"组织不存在: id={org_id}")
+
+    before, _before_rel = _find_employee_in_org(org_models, org_id, userid)
+    _refresh_wechat_member(org_models, organization, userid)
+    employee, org_rel = _find_employee_in_org(org_models, org_id, userid)
+    if employee is None or org_rel is None:
+        raise ValueError(f"企业微信拉取后，该组织没有这个企微账号: userid={userid}")
+    return EnsuredSyncEmployee(
+        record=_record_for_employee(org_models, employee, org_rel),
+        existed=before is not None,
+    )
+
+
+def _refresh_wechat_member(org_models, organization, userid: str) -> None:
+    from app.domain.wechat_work.client import WechatWorkClient
+    from app.domain.wechat_work.sync_service import WechatWorkSyncService
+
+    client = WechatWorkClient.from_organization(organization)
+    WechatWorkSyncService(client, org_models).refresh_user_from_wecom(
+        organization,
+        userid,
     )
 
 

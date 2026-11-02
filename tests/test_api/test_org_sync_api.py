@@ -173,6 +173,13 @@ def _post_ensure(org_models, payload):
     )
 
 
+def _post_refresh_from_wecom(org_models, payload):
+    return _client(org_models).post(
+        "/api/v1/org/sync/employees/refresh-from-wecom",
+        json=payload,
+    )
+
+
 _ROW_FIELDS = (
     "enterprise_wechat_user_id",
     "username",
@@ -430,5 +437,65 @@ class TestEnsureSyncEmployeeApi:
             assert client.get_user_calls == ["nobody"]
             assert org_models.Employee.query.count() == 0
             assert User.query.count() == 0
+        finally:
+            engine.dispose()
+
+
+class TestRefreshSyncEmployeeFromWecomApi:
+    """POST /org/sync/employees/refresh-from-wecom 按企业微信拉取结果返回同步行。"""
+
+    def test_absent_member_returns_resigned_row(self, monkeypatch):
+        org_models, engine = _setup()
+        try:
+            organization = org_models.Organization(
+                name="洋帆", code="refresh-api", is_active=True
+            )
+            organization.add(True)
+            user = User(
+                username="ceshi112",
+                password_hash="hashed",
+                is_active=True,
+                name="技术部-测试2-财务实习生",
+            )
+            user.add(True)
+            employee = org_models.Employee(
+                name="技术部-测试2-财务实习生",
+                gender=0,
+                is_senior=False,
+                user_id=user.id,
+                enterprise_wechat_user_id="ceshi112",
+            )
+            employee.add(True)
+            org_models.EmployeeOrgRel(
+                employee_id=employee.id,
+                org_id=organization.id,
+                status=3,
+                external_user_id="ceshi112",
+            ).add(True)
+
+            class _AbsentClient:
+                def get_user(self, user_id):
+                    raise ValueError(
+                        "获取企业微信成员详情失败: Error code: 60111, userid not found"
+                    )
+
+            monkeypatch.setattr(
+                "app.domain.wechat_work.client.WechatWorkClient.from_organization",
+                lambda org: _AbsentClient(),
+            )
+
+            response = _post_refresh_from_wecom(
+                org_models,
+                {
+                    "org_id": organization.id,
+                    "enterprise_wechat_user_id": "ceshi112",
+                },
+            )
+            assert response.status_code == 200
+            data = response.json()["data"]
+            assert data["emp_status"] == -1
+            assert data["is_active"] is False
+            assert data["existed"] is True
+            assert User.get(user.id).is_active is False
         finally:
             engine.dispose()

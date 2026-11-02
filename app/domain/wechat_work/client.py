@@ -115,21 +115,43 @@ class WechatWorkClient:
             logger.error(f"获取部门列表失败: {e}")
             raise ValueError(f"获取企业微信部门列表失败: {e}")
 
-    def get_department(self, dept_id: int) -> Dict[str, Any]:
-        """获取单个部门详情
+    def get_department(self, dept_id: int) -> List[Dict[str, Any]]:
+        """获取指定部门及其子部门列表（cgi-bin/department/list）
 
         Args:
             dept_id: 部门 ID
 
         Returns:
-            部门详情
+            部门列表
         """
         try:
             result = self.client.department.get(dept_id)
             return result
         except Exception as e:
+            logger.error(f"获取部门列表失败: dept_id={dept_id}, {e}")
+            raise ValueError(f"获取企业微信部门列表失败: {e}")
+
+    def get_department_detail(self, dept_id: int) -> Dict[str, Any]:
+        """获取单个部门详情（cgi-bin/department/get）
+
+        wechatpy 没有封装该接口，这里直接调用。返回体含 department_leader
+        （部门负责人 userid 列表）。
+
+        Args:
+            dept_id: 部门 ID
+
+        Returns:
+            部门详情字典；返回体缺少 department 时为空字典
+        """
+        try:
+            payload = self.client.get(
+                "department/get", params={"id": int(dept_id)}
+            )
+        except Exception as e:
             logger.error(f"获取部门详情失败: dept_id={dept_id}, {e}")
-            raise ValueError(f"获取企业微信部门详情失败: {e}")
+            raise ValueError(f"获取企业微信部门详情失败: dept_id={dept_id}, {e}")
+        department = payload.get("department") if isinstance(payload, dict) else None
+        return department if isinstance(department, dict) else {}
 
     # ==================== 成员 API ====================
 

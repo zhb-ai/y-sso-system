@@ -124,6 +124,9 @@
                   <el-icon class="dept-icon"><Folder /></el-icon>
                   <span class="dept-name">{{ node.label }}</span>
                   <span class="dept-count">{{ data.employee_count || 0 }}</span>
+                  <span v-if="data.primary_leader_name" class="dept-leader" :title="`负责人：${data.primary_leader_name}`">
+                    {{ data.primary_leader_name }}
+                  </span>
                   <span class="dept-actions">
                     <el-tooltip content="添加子部门">
                       <el-button size="small" link @click.stop="handleCreateDept(data)">
@@ -333,13 +336,44 @@
               <el-form-item label="排序">
                 <el-input-number v-model="deptForm.sort_order" :min="0" style="width: 120px" />
               </el-form-item>
+              <el-form-item v-if="deptForm.id" label="负责人">
+                <el-select
+                  v-model="deptForm.leader_ids"
+                  multiple
+                  filterable
+                  clearable
+                  collapse-tags
+                  collapse-tags-tooltip
+                  placeholder="选择部门负责人"
+                  style="width: 100%"
+                  :loading="leaderLoading"
+                  @change="handleLeaderChange"
+                >
+                  <el-option
+                    v-for="emp in leaderCandidates"
+                    :key="emp.employee_id"
+                    :label="leaderCandidateLabel(emp)"
+                    :value="emp.employee_id"
+                  />
+                </el-select>
+              </el-form-item>
+              <el-form-item v-if="deptForm.id && deptForm.leader_ids.length > 1" label="主负责人">
+                <el-select v-model="deptForm.primary_leader_id" clearable placeholder="默认取第一位负责人" style="width: 100%">
+                  <el-option
+                    v-for="employeeId in deptForm.leader_ids"
+                    :key="employeeId"
+                    :label="leaderName(employeeId)"
+                    :value="employeeId"
+                  />
+                </el-select>
+              </el-form-item>
             </el-form>
           </div>
         </div>
       </div>
       <template #footer>
         <el-button @click="deptDialogVisible = false">取消</el-button>
-        <el-button type="primary" @click="submitDeptForm" :loading="submitLoading">确定</el-button>
+        <el-button type="primary" @click="submitDeptForm" :loading="submitLoading" :disabled="leaderLoading">确定</el-button>
       </template>
     </el-dialog>
 
@@ -875,10 +909,15 @@ const deptForm = reactive({
   name: "",
   parent_id: null,
   sort_order: 0,
+  leader_ids: [],
+  primary_leader_id: null,
 });
 const deptRules = {
   name: [{ required: true, message: "请输入部门名称", trigger: "blur" }],
 };
+const leaderCandidates = ref([]);
+const leaderLoading = ref(false);
+const leaderLoaded = ref(false);
 
 const employeeFormRef = ref(null);
 const employeeForm = reactive({
@@ -1342,14 +1381,84 @@ const handleCreateDept = (parent) => {
     name: "",
     parent_id: parent?.id || null,
     sort_order: 0,
+    leader_ids: [],
+    primary_leader_id: null,
   });
+  leaderCandidates.value = [];
+  leaderLoaded.value = false;
   deptDialogVisible.value = true;
 };
 
 // 编辑部门
-const handleEditDept = (dept) => {
-  Object.assign(deptForm, dept);
+const handleEditDept = async (dept) => {
+  const leaders = Array.isArray(dept.leaders) ? dept.leaders : [];
+  const primary = leaders.find((item) => item.is_primary);
+  Object.assign(deptForm, {
+    id: dept.id,
+    name: dept.name,
+    parent_id: dept.parent_id ?? null,
+    sort_order: dept.sort_order ?? 0,
+    leader_ids: leaders.map((item) => item.employee_id),
+    primary_leader_id: primary
+      ? primary.employee_id
+      : (leaders[0]?.employee_id ?? null),
+  });
+  leaderCandidates.value = leaders.map((item) => ({
+    employee_id: item.employee_id,
+    name: item.employee_name || String(item.employee_id),
+  }));
+  // 部门树没返回负责人字段时不读写负责人，避免误清空
+  leaderLoaded.value = Array.isArray(dept.leaders);
   deptDialogVisible.value = true;
+  if (leaderLoaded.value) {
+    await loadLeaderCandidates(dept.id);
+  }
+};
+
+// 负责人候选展示名
+const leaderCandidateLabel = (emp) => {
+  const name = emp.name || String(emp.employee_id);
+  const extra = emp.position || emp.emp_no;
+  return extra ? `${name}（${extra}）` : name;
+};
+
+const leaderName = (employeeId) => {
+  const candidate = leaderCandidates.value.find((item) => item.employee_id === employeeId);
+  return candidate ? leaderCandidateLabel(candidate) : String(employeeId);
+};
+
+// 负责人变化时同步主负责人
+const handleLeaderChange = (values) => {
+  if (!values || values.length === 0) {
+    deptForm.primary_leader_id = null;
+    return;
+  }
+  if (!values.includes(deptForm.primary_leader_id)) {
+    deptForm.primary_leader_id = values[0];
+  }
+};
+
+// 加载负责人候选（负责人本身来自部门树节点）
+const loadLeaderCandidates = async (deptId) => {
+  leaderLoading.value = true;
+  try {
+    const res = await departmentApi.getLeaderCandidates(deptId);
+    const candidates = res.data || [];
+    // 当前负责人不在候选里（如已离职）时仍要显示，便于查看和移除
+    for (const leaderId of deptForm.leader_ids) {
+      if (!candidates.some((item) => item.employee_id === leaderId)) {
+        const existing = leaderCandidates.value.find(
+          (item) => item.employee_id === leaderId,
+        );
+        candidates.push(existing || { employee_id: leaderId, name: String(leaderId) });
+      }
+    }
+    leaderCandidates.value = candidates;
+  } catch (e) {
+    ElMessage.error(e.message || "加载负责人候选失败");
+  } finally {
+    leaderLoading.value = false;
+  }
 };
 
 // 删除部门
@@ -1377,6 +1486,8 @@ const handleDeleteDept = async (dept) => {
 // 提交部门表单
 const submitDeptForm = async () => {
   if (!deptFormRef.value) return;
+  // 负责人还在加载时提交会把负责人误清空
+  if (deptForm.id && leaderLoading.value) return;
 
   // 先进行表单校验，校验失败直接返回，不进入后续逻辑
   const isValid = await deptFormRef.value.validate().catch(() => false);
@@ -1385,7 +1496,19 @@ const submitDeptForm = async () => {
   submitLoading.value = true;
   try {
     if (deptForm.id) {
-      await departmentApi.update(deptForm.id, deptForm);
+      await departmentApi.update(deptForm.id, {
+        name: deptForm.name,
+        parent_id: deptForm.parent_id,
+        sort_order: deptForm.sort_order,
+      });
+      // 负责人数据没加载成功时不动服务端负责人，避免误清空
+      if (leaderLoaded.value) {
+        await departmentApi.setLeaders({
+          dept_id: deptForm.id,
+          employee_ids: deptForm.leader_ids,
+          primary_employee_id: deptForm.primary_leader_id,
+        });
+      }
       ElMessage.success("更新成功");
     } else {
       await departmentApi.create({ ...deptForm, org_id: currentOrgId.value });
@@ -2118,6 +2241,15 @@ onUnmounted(() => {
 }
 .dept-count {
   margin: 0 8px;
+}
+.dept-leader {
+  margin-right: 8px;
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--el-font-size-xs);
+  color: var(--el-text-color-secondary);
 }
 .dept-actions {
   opacity: 0;

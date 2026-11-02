@@ -6,8 +6,9 @@
 部门树沿用已有 GET /api/v1/org/dept/tree，不再另建。
 
 端点：
-| GET  | /org/sync/employees        | 分页导出员工同步行（含任职部门与岗位） |
-| POST | /org/sync/employees/ensure | 按企微 userid 返回一名员工同步行 |
+| GET  | /org/sync/employees              | 分页导出员工同步行（含任职部门与岗位） |
+| POST | /org/sync/employees/ensure       | 按企微 userid 返回一名员工同步行 |
+| POST | /org/sync/employees/refresh-from-wecom | 从企业微信拉取该账号并更新本系统员工后返回同步行 |
 """
 
 from typing import Optional
@@ -18,7 +19,11 @@ from pydantic import BaseModel, Field
 from yweb import DTO
 from yweb.response import ItemResponse, PageResponse, Resp
 
-from app.services.org_sync import ensure_employee_for_sync, list_employees_for_sync
+from app.services.org_sync import (
+    ensure_employee_for_sync,
+    list_employees_for_sync,
+    refresh_employee_from_wecom,
+)
 
 
 class SyncEmployeeDeptData(DTO):
@@ -183,6 +188,35 @@ def create_org_sync_router(org_models) -> APIRouter:
     def ensure_sync_employee(body: EnsureSyncEmployeeRequest):
         try:
             result = ensure_employee_for_sync(
+                org_models,
+                org_id=body.org_id,
+                enterprise_wechat_user_id=body.enterprise_wechat_user_id,
+            )
+        except ValueError as exc:
+            return Resp.BadRequest(message=str(exc))
+        return Resp.OK(
+            data=EnsureSyncEmployeeData(
+                **_sync_employee_kwargs(result.record),
+                existed=result.existed,
+            )
+        )
+
+    @router.post(
+        "/org/sync/employees/refresh-from-wecom",
+        response_model=ItemResponse[EnsureSyncEmployeeData],
+        summary="下游同步：从企业微信拉取一名成员并更新",
+        description=(
+            "按企微 userid 读取企业微信成员的信息和状态，并更新本系统员工。"
+            "读到成员时同步员工、部门和雇佣状态。"
+            "企业微信已没有该成员时，更新本组织里已有的这名员工：雇佣状态改为离职，"
+            "删除部门任职，关联用户改为停用。"
+            "然后返回与 GET /org/sync/employees 相同的一行。"
+            "认证与 GET /org/sync/employees 相同：已登录且具备 organization:manage。"
+        ),
+    )
+    def refresh_sync_employee_from_wecom(body: EnsureSyncEmployeeRequest):
+        try:
+            result = refresh_employee_from_wecom(
                 org_models,
                 org_id=body.org_id,
                 enterprise_wechat_user_id=body.enterprise_wechat_user_id,

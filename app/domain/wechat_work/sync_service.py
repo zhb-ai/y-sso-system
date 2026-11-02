@@ -40,6 +40,16 @@ logger = get_logger()
 WECHAT_WORK_ROOT_DEPT_ID = "1"
 
 
+def _wecom_member_absent(exc: BaseException) -> bool:
+    """企业微信表示该 userid 已不存在。其它错误不是这个结果。"""
+    text = str(exc).lower()
+    return (
+        "60111" in text
+        or "userid not found" in text
+        or "userid not exist" in text
+    )
+
+
 class WechatWorkSyncService(BaseSyncService):
     """企业微信组织架构同步服务
 
@@ -62,6 +72,7 @@ class WechatWorkSyncService(BaseSyncService):
     employee_model = None
     emp_org_rel_model = None
     emp_dept_rel_model = None
+    dept_leader_model = None
 
     # ==================== 同步锁 ====================
 
@@ -92,6 +103,7 @@ class WechatWorkSyncService(BaseSyncService):
             self.employee_model = org_models.Employee
             self.emp_org_rel_model = org_models.EmployeeOrgRel
             self.emp_dept_rel_model = org_models.EmployeeDeptRel
+            self.dept_leader_model = getattr(org_models, "DepartmentLeader", None)
 
         self.client = client
         super().__init__()
@@ -228,9 +240,46 @@ class WechatWorkSyncService(BaseSyncService):
                 ),
                 "name": d.get("name", ""),
                 "sort_order": d.get("order", 0),
+                "department_leader": self._department_leader_ids(d),
             })
 
         logger.debug(f"获取企微部门: 共 {len(result)} 个（已过滤根部门）")
+        return result
+
+    def _department_leader_ids(self, raw: Dict[str, Any]) -> Optional[List[str]]:
+        """读取部门负责人 userid 列表。
+
+        department/list 在部分应用类型下不返回 department_leader，此时按部门详情补取。
+        返回 None 表示企微没有给出该字段（同步时跳过该部门负责人，不清空本地数据）；
+        空列表表示该部门确实没有负责人。
+        """
+        if "department_leader" in raw:
+            return self._clean_leader_ids(raw.get("department_leader"))
+
+        dept_id = raw.get("id")
+        get_detail = getattr(self.client, "get_department_detail", None)
+        if dept_id is None or get_detail is None:
+            return None
+        try:
+            detail = get_detail(int(dept_id))
+        except Exception as exc:
+            logger.warning(
+                f"读取部门负责人失败，本次跳过该部门负责人: "
+                f"external_dept_id={dept_id}, error={exc}"
+            )
+            return None
+        if not isinstance(detail, dict) or "department_leader" not in detail:
+            return None
+        return self._clean_leader_ids(detail.get("department_leader"))
+
+    @staticmethod
+    def _clean_leader_ids(values) -> List[str]:
+        """把负责人 userid 列表规整成去重后的字符串列表。"""
+        result: List[str] = []
+        for value in values or []:
+            userid = str(value or "").strip()
+            if userid and userid not in result:
+                result.append(userid)
         return result
 
     def fetch_employees(self, org) -> List[Dict[str, Any]]:
@@ -406,14 +455,25 @@ class WechatWorkSyncService(BaseSyncService):
             child.save(commit=True)
 
         # 2. 清理员工-部门关联
+        # synchronize_session=False：批量删除后不让 session 标记已加载的关联对象为已删除，
+        # 避免随后 dept.save() 的级联保存碰到已删除实例而报错。
         self.emp_dept_rel_model.query.filter(
             self.emp_dept_rel_model.dept_id == dept.id,
-        ).delete()
+        ).delete(synchronize_session=False)
 
-        # 3. 软删除部门
+        # 3. 清理部门负责人关联
+        if self.dept_leader_model is not None:
+            self.dept_leader_model.query.filter(
+                self.dept_leader_model.dept_id == dept.id,
+            ).delete(synchronize_session=False)
+        dept.primary_leader_id = None
+
+        # 4. 软删除部门
         dept.deleted_at = datetime.now()
+        internal_dept_id = dept.id
         dept.save(commit=True)
-        logger.info(f"部门已软删除: external_dept_id={dept_id}, id={dept.id}")
+        # 软删除后框架会把实例当作已删除，不能再读属性，日志用之前取到的 ID
+        logger.info(f"部门已软删除: external_dept_id={dept_id}, id={internal_dept_id}")
 
     def handle_create_user(self, org, event_data: Dict[str, Any]):
         """处理成员创建事件"""
@@ -506,6 +566,58 @@ class WechatWorkSyncService(BaseSyncService):
             self._on_employee_mark_resigned(employee, rel)
 
         logger.info(f"成员已标记离职: userid={user_id}, employee_id={rel.employee_id}")
+
+    def refresh_user_from_wecom(self, org, user_id: str) -> None:
+        """从企业微信读取一名成员，并按读取结果更新本组织的员工。
+
+        读到成员时，同步员工、部门和雇佣状态。状态 5（已离职）时停用关联用户。
+        企业微信返回成员不存在（errcode 60111）时，按删除成员事件更新本组织：
+        雇佣状态改为离职，删除部门任职，停用关联用户。
+        其它读取失败原样抛出，不改本地员工。
+        """
+        user_id = str(user_id or "").strip()
+        if not user_id:
+            raise ValueError("缺少 userid 参数")
+        try:
+            detail = self.client.get_user(user_id)
+        except ValueError as exc:
+            if not _wecom_member_absent(exc):
+                raise
+            self.handle_delete_user(org, {"UserID": user_id})
+            rel = self.emp_org_rel_model.query.filter(
+                self.emp_org_rel_model.org_id == org.id,
+                self.emp_org_rel_model.external_user_id == user_id,
+            ).first()
+            if rel is None:
+                raise ValueError(
+                    f"企业微信没有这个成员，本组织也没有: userid={user_id}"
+                ) from exc
+            return
+        if not isinstance(detail, dict) or not detail:
+            raise ValueError(f"获取企业微信成员详情失败: userid={user_id}")
+        self.sync_user_by_userid(org, user_id)
+        self._apply_pulled_status(org, user_id, detail)
+
+    def _apply_pulled_status(self, org, user_id: str, detail: Dict[str, Any]) -> None:
+        """把本次读到的企微成员状态写到组织任职。离职时停用关联用户。"""
+        rel = self.emp_org_rel_model.query.filter(
+            self.emp_org_rel_model.org_id == org.id,
+            self.emp_org_rel_model.external_user_id == user_id,
+        ).first()
+        if rel is None:
+            raise ValueError(f"拉取企业微信成员后未找到组织任职: userid={user_id}")
+        try:
+            wechat_status = int(detail.get("status") or 1)
+        except (TypeError, ValueError):
+            wechat_status = 1
+        status = self._map_status(wechat_status)
+        if rel.status != status:
+            rel.status = status
+            rel.save(commit=True)
+        if status == EmployeeStatus.RESIGNED.value:
+            employee = self.employee_model.get(rel.employee_id)
+            if employee is not None:
+                self._on_employee_mark_resigned(employee, rel)
 
     def sync_user_by_userid(self, org, user_id: str) -> Dict[str, Any]:
         """按 userid 拉取一名企微成员，同步员工、部门，并绑定系统用户。
@@ -873,6 +985,156 @@ class WechatWorkSyncService(BaseSyncService):
             if primary_dept_id and employee.primary_dept_id != primary_dept_id:
                 employee.primary_dept_id = primary_dept_id
                 employee.save(commit=True)
+
+    # ==================== 全量同步：主部门与部门负责人 ====================
+
+    def sync_employee_dept_relations(self, org) -> SyncResult:
+        """全量同步最后一步：员工-部门关系，并补齐主部门与部门负责人。
+
+        基类只维护任职关系。企业微信返回的 main_department（主部门）和
+        department_leader（部门负责人）在本方法里补写，失败只记错误不中断同步。
+        """
+        result = super().sync_employee_dept_relations(org)
+        try:
+            self._apply_primary_departments(org)
+        except Exception as exc:
+            logger.error(f"同步员工主部门失败: org_id={org.id}, {exc}")
+            result.add_error(f"同步员工主部门失败: {exc}")
+        try:
+            self._apply_department_leaders(org)
+        except Exception as exc:
+            logger.error(f"同步部门负责人失败: org_id={org.id}, {exc}")
+            result.add_error(f"同步部门负责人失败: {exc}")
+        return result
+
+    def _apply_primary_departments(self, org) -> None:
+        """按企微 main_department 写员工主部门。
+
+        main_department 缺失或不在可见范围内时，保留已有的有效主部门；
+        已有主部门已不属于该员工的任职部门时，退回最小部门 ID。
+        """
+        employees = self._cached_employees or []
+        if not employees:
+            return
+
+        ext_to_dept_id = self._external_dept_map(org)
+        rels = self.emp_org_rel_model.query.filter(
+            self.emp_org_rel_model.org_id == org.id
+        ).all()
+        ext_to_employee_id = {
+            str(r.external_user_id): r.employee_id
+            for r in rels if r.external_user_id
+        }
+
+        for emp_data in employees:
+            ext_user_id = str(emp_data.get("external_user_id") or "")
+            employee_id = ext_to_employee_id.get(ext_user_id)
+            if not employee_id:
+                continue
+
+            employee = self.employee_model.get(employee_id)
+            if employee is None:
+                continue
+
+            department_ids = [
+                ext_to_dept_id[str(ext_id)]
+                for ext_id in emp_data.get("department_ids") or []
+                if str(ext_id) in ext_to_dept_id
+            ]
+
+            primary_dept_id = None
+            main_dept_id = emp_data.get("main_department")
+            if main_dept_id is not None:
+                primary_dept_id = ext_to_dept_id.get(str(main_dept_id))
+            if primary_dept_id is None:
+                current = getattr(employee, "primary_dept_id", None)
+                if current in department_ids or not department_ids:
+                    continue
+                primary_dept_id = min(department_ids)
+
+            if getattr(employee, "primary_dept_id", None) != primary_dept_id:
+                employee.primary_dept_id = primary_dept_id
+                employee.save(commit=True)
+
+    def _apply_department_leaders(self, org) -> None:
+        """按企微 department_leader 写部门负责人。
+
+        企微只给负责人列表，不区分主负责人；这里取第一个可解析的负责人
+        写 Department.primary_leader_id。企微未返回该字段的部门跳过。
+        """
+        if self.dept_leader_model is None:
+            logger.warning("未配置部门负责人模型，跳过部门负责人同步")
+            return
+
+        departments = self._cached_departments
+        if departments is None:
+            departments = self.fetch_departments(org)
+
+        depts = self.dept_model.query.filter(
+            self.dept_model.org_id == org.id
+        ).all()
+        dept_by_ext = {
+            str(d.external_dept_id): d for d in depts if d.external_dept_id
+        }
+        rels = self.emp_org_rel_model.query.filter(
+            self.emp_org_rel_model.org_id == org.id
+        ).all()
+        ext_to_employee_id = {
+            str(r.external_user_id): r.employee_id
+            for r in rels if r.external_user_id
+        }
+
+        for data in departments:
+            dept = dept_by_ext.get(str(data.get("external_dept_id") or ""))
+            leader_userids = data.get("department_leader")
+            if dept is None or leader_userids is None:
+                continue
+
+            employee_ids: List[int] = []
+            for userid in leader_userids:
+                employee_id = ext_to_employee_id.get(str(userid))
+                if employee_id and employee_id not in employee_ids:
+                    employee_ids.append(employee_id)
+            self._save_department_leaders(dept, employee_ids)
+
+    def _save_department_leaders(self, dept, employee_ids: List[int]) -> None:
+        """把某个部门的负责人写成 DepartmentLeader 关联，并更新主负责人。"""
+        existing_rels = self.dept_leader_model.query.filter(
+            self.dept_leader_model.dept_id == dept.id
+        ).all()
+        current = {row.employee_id: row for row in existing_rels}
+
+        for index, employee_id in enumerate(employee_ids):
+            row = current.pop(employee_id, None)
+            if row is None:
+                self.dept_leader_model(
+                    dept_id=dept.id,
+                    employee_id=employee_id,
+                    sort_order=index,
+                ).save(commit=True)
+            elif getattr(row, "sort_order", None) != index:
+                row.sort_order = index
+                row.save(commit=True)
+
+        for row in current.values():
+            self.dept_leader_model.query.filter(
+                self.dept_leader_model.id == row.id
+            ).delete()
+
+        primary_leader_id = employee_ids[0] if employee_ids else None
+        if getattr(dept, "primary_leader_id", None) != primary_leader_id:
+            dept.primary_leader_id = primary_leader_id
+            dept.save(commit=True)
+
+    def _external_dept_map(self, org) -> Dict[str, int]:
+        """外部部门 ID → 本地部门 ID。"""
+        depts = self.dept_model.query.filter(
+            self.dept_model.org_id == org.id
+        ).all()
+        return {
+            str(d.external_dept_id): d.id
+            for d in depts if d.external_dept_id
+        }
 
     # ==================== 生命周期钩子 ====================
 

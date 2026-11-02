@@ -14,7 +14,8 @@
 from fastapi import Depends
 
 from yweb.auth import setup_auth
-from yweb.organization import setup_organization
+from yweb.organization import create_org_models, create_org_service
+from yweb.organization.api import create_org_router
 from yweb.log import get_logger
 
 from app.config import settings
@@ -141,17 +142,42 @@ def register_all_routes(app):
 
     # ------------------------------------------------------------------
     # 6. 组织架构模块（产出 org 对象，后续路由依赖它）
+    #    不使用 setup_organization：需要给部门树挂自定义节点构建器，
+    #    让 /org/dept/tree 一次返回负责人信息。
     # ------------------------------------------------------------------
-    org = setup_organization(
-        app=app,
-        api_prefix="/api/v1",
-        tags=["组织架构"],
+    from app.services.dept_leader_app import build_department_tree_node
+
+    org = create_org_models(
         employee_mixin=EmployeeUserMixin,
         emp_org_rel_mixin=EmployeeOrgRelMixin,
-        dependencies=[Depends(require_permission('organization:manage'))],
     )
+    org_service = create_org_service(org)
+    org_router = create_org_router(
+        org_model=org.Organization,
+        dept_model=org.Department,
+        employee_model=org.Employee,
+        emp_org_rel_model=org.EmployeeOrgRel,
+        emp_dept_rel_model=org.EmployeeDeptRel,
+        dept_leader_model=org.DepartmentLeader,
+        org_service=org_service,
+        prefix="",
+        tags=["组织架构"],
+        dependencies=[Depends(require_permission('organization:manage'))],
+        tree_node_builder=lambda dept, data: build_department_tree_node(org, dept, data),
+    )
+    app.include_router(org_router, prefix="/api/v1/org")
     set_app_org_models(org)  # 供 AuthServiceImpl 等复用，避免 ensure_dynamic_models 重复创建模型
     perm_registry.register("/api/v1/org", "组织架构", "organization")
+
+    # 部门负责人（编辑部门弹窗）
+    from app.api.v1.dept_leader import create_dept_leader_router
+
+    app.include_router(
+        create_dept_leader_router(org),
+        prefix="/api/v1",
+        tags=["组织架构"],
+        dependencies=[Depends(require_permission('organization:manage'))],
+    )
 
     # ------------------------------------------------------------------
     # 7. 员工账号管理（依赖 org）

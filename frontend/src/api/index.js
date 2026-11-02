@@ -249,6 +249,8 @@ export const departmentApi = {
   move: (deptId, newParentId) => api.post('/v1/org/dept/move', null, { params: { dept_id: deptId, new_parent_id: newParentId } }),
   delete: (deptId, force = false) => api.post('/v1/org/dept/delete', null, { params: { dept_id: deptId, force } }),
   getEmployees: (deptId, params = {}) => api.get('/v1/org/dept/employees', { params: { dept_id: deptId, ...params } }),
+  getLeaderCandidates: (deptId) => api.get('/v1/org/dept/leader-candidates', { params: { dept_id: deptId } }),
+  setLeaders: (data) => api.post('/v1/org/dept/leaders/set', data),
   addLeader: (data) => api.post('/v1/org/dept/add-leader', data),
   removeLeader: (deptId, employeeId) => api.post('/v1/org/dept/remove-leader', null, { params: { dept_id: deptId, employee_id: employeeId } }),
 }

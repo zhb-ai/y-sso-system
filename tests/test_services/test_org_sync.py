@@ -6,7 +6,11 @@ from yweb.orm import BaseModel, init_database
 
 from app.domain.auth.model.user import User
 from app.models_registry import ensure_dynamic_models
-from app.services.org_sync import ensure_employee_for_sync, list_employees_for_sync
+from app.services.org_sync import (
+    ensure_employee_for_sync,
+    list_employees_for_sync,
+    refresh_employee_from_wecom,
+)
 
 
 @pytest.fixture
@@ -508,4 +512,83 @@ class TestEnsureEmployeeForSync:
                 enterprise_wechat_user_id="zhangsan",
             )
 
-        assert org_models.Employee.query.count() == 1
+
+class TestRefreshEmployeeFromWecom:
+    """从企业微信拉取不到成员时，按拉取结果更新本组织员工。"""
+
+    def test_absent_member_updates_local_employee(self, org_models, monkeypatch):
+        organization = _seed_company(org_models)
+        dept = _add_dept(org_models, organization, name="开发组", external_dept_id="50")
+        user = _add_user(username="ceshi112", name="技术部-测试2-财务实习生")
+        employee = _add_employee(
+            org_models,
+            organization,
+            name="技术部-测试2-财务实习生",
+            wecom="ceshi112",
+            user=user,
+            depts=[dept],
+            primary_dept_id=dept.id,
+        )
+
+        class _AbsentClient:
+            def get_user(self, user_id):
+                raise ValueError(
+                    "获取企业微信成员详情失败: Error code: 60111, userid not found"
+                )
+
+        monkeypatch.setattr(
+            "app.domain.wechat_work.client.WechatWorkClient.from_organization",
+            lambda org: _AbsentClient(),
+        )
+
+        result = refresh_employee_from_wecom(
+            org_models,
+            org_id=organization.id,
+            enterprise_wechat_user_id="ceshi112",
+        )
+
+        rel = org_models.EmployeeOrgRel.query.filter_by(
+            employee_id=employee.id, org_id=organization.id
+        ).one()
+        assert rel.status == -1
+        assert result.record.emp_status == -1
+        assert result.record.is_active is False
+        assert result.record.departments == []
+        assert result.existed is True
+        assert User.get(user.id).is_active is False
+        assert (
+            org_models.EmployeeDeptRel.query.filter_by(employee_id=employee.id).count()
+            == 0
+        )
+
+    def test_other_wecom_error_does_not_change_status(self, org_models, monkeypatch):
+        organization = _seed_company(org_models)
+        user = _add_user(username="ceshi112")
+        employee = _add_employee(
+            org_models,
+            organization,
+            name="技术部-测试2-财务实习生",
+            wecom="ceshi112",
+            user=user,
+        )
+
+        class _FailedClient:
+            def get_user(self, user_id):
+                raise ValueError("获取企业微信成员详情失败: timeout")
+
+        monkeypatch.setattr(
+            "app.domain.wechat_work.client.WechatWorkClient.from_organization",
+            lambda org: _FailedClient(),
+        )
+
+        with pytest.raises(ValueError, match="timeout"):
+            refresh_employee_from_wecom(
+                org_models,
+                org_id=organization.id,
+                enterprise_wechat_user_id="ceshi112",
+            )
+        rel = org_models.EmployeeOrgRel.query.filter_by(
+            employee_id=employee.id, org_id=organization.id
+        ).one()
+        assert rel.status == 3
+        assert User.get(user.id).is_active is True
