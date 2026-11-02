@@ -5,74 +5,19 @@
       <h5>欢迎回来，{{ userInfo?.username || '管理员' }}！</h5>
     </div>
 
-    <!-- 统计卡片 -->
-    <div class="stats-cards">
-      <template v-if="loading">
-        <el-card shadow="hover" class="stat-card" v-for="i in 4" :key="i">
-          <div class="stat-content">
-            <div class="stat-info">
-              <el-skeleton animated :rows="1" />
-              <el-skeleton animated :rows="1" />
-            </div>
-            <div class="stat-icon skeleton-icon">
-              <el-skeleton animated :rows="1" />
-            </div>
-          </div>
-        </el-card>
-      </template>
-      <template v-else>
-        <el-card shadow="hover" class="stat-card">
-          <div class="stat-content">
-            <div class="stat-info">
-              <h3>{{ applicationCount }}</h3>
-              <p>已注册应用</p>
-            </div>
-            <div class="stat-icon application">
-              <el-icon><Grid /></el-icon>
-            </div>
-          </div>
-        </el-card>
-        
-        <el-card shadow="hover" class="stat-card">
-          <div class="stat-content">
-            <div class="stat-info">
-              <h3>{{ userCount }}/{{ totalUserCount }}</h3>
-              <p>日活用户/总用户</p>
-            </div>
-            <div class="stat-icon user">
-              <el-icon><User /></el-icon>
-            </div>
-          </div>
-        </el-card>
-        
-        <el-card shadow="hover" class="stat-card">
-          <div class="stat-content">
-            <div class="stat-info">
-              <h3>{{ employeeCount }}</h3>
-              <p>员工数量</p>
-            </div>
-            <div class="stat-icon role">
-              <el-icon><Management /></el-icon>
-            </div>
-          </div>
-        </el-card>
-        
-        <el-card shadow="hover" class="stat-card">
-          <div class="stat-content">
-            <div class="stat-info">
-              <h3>{{ departmentCount }}</h3>
-              <p>部门数量</p>
-            </div>
-            <div class="stat-icon department">
-              <el-icon><OfficeBuilding /></el-icon>
-            </div>
-          </div>
-        </el-card>
-      </template>
-    </div>
-    
+    <!-- 统计卡片（桌面端） -->
+    <StatsCards
+      class="desktop-block"
+      :loading="loading"
+      :application-count="applicationCount"
+      :user-count="userCount"
+      :total-user-count="totalUserCount"
+      :employee-count="employeeCount"
+      :department-count="departmentCount"
+    />
+
     <!-- 最近登录记录筛选条件 -->
-    <el-card class="filter-card" shadow="hover">
+    <el-card class="filter-card desktop-block" shadow="hover">
       <el-form :inline="true" :model="loginFilterForm" class="filter-form">
         <el-form-item label="用户名">
           <el-input
@@ -126,7 +71,7 @@
     </el-card>
 
     <!-- 登录记录 -->
-    <el-card class="data-card login-record-card" shadow="hover">
+    <el-card class="data-card login-record-card desktop-block" shadow="hover">
       <template #header>
         <div class="login-record-header">
           <div class="header-title">
@@ -190,6 +135,68 @@
         ></el-pagination>
       </div>
     </el-card>
+
+    <MobileAdminList
+      v-model:keyword="searchUsername"
+      title="仪表盘"
+      :subtitle="`欢迎回来，${userInfo?.username || '管理员'}！`"
+      search-placeholder="请输入用户名"
+      filterable
+      :filter-active="!!(searchIp || loginFilterForm.status)"
+      :loading="loginLoading"
+      :empty="!loginLoading && mobileLogins.length === 0"
+      infinite
+      :loading-more="loginLoadingMore"
+      :finished="loginFinished"
+      @search="handleSearch"
+      @query="handleSearch"
+      @reset="handleReset"
+      @load-more="loadMoreLogins"
+    >
+      <template #filter>
+        <el-form label-position="top" class="m-filter-form" @submit.prevent>
+          <el-form-item label="登录IP">
+            <el-input v-model="searchIp" placeholder="请输入登录IP" clearable />
+          </el-form-item>
+          <el-form-item label="状态">
+            <el-select v-model="loginFilterForm.status" placeholder="请选择状态" clearable>
+              <el-option label="全部" value="" />
+              <el-option label="成功" value="success" />
+              <el-option label="失败" value="failed" />
+            </el-select>
+          </el-form-item>
+        </el-form>
+      </template>
+      <template #scroll-top>
+        <StatsCards
+          :loading="loading"
+          :application-count="applicationCount"
+          :user-count="userCount"
+          :total-user-count="totalUserCount"
+          :employee-count="employeeCount"
+          :department-count="departmentCount"
+        />
+        <div class="m-section-title">
+          登录记录
+          <span v-if="pagination.total">共 {{ pagination.total }} 条</span>
+        </div>
+      </template>
+      <MobileRecordCard
+        v-for="row in mobileLogins"
+        :key="row.id || `${row.username}-${row.created_at}`"
+        :row="row"
+        :fields="loginFields(row)"
+      />
+      <template #empty>
+        <EmptyState
+          type="data"
+          :icon="Clock"
+          title="暂无登录记录"
+          description="系统还没有记录任何登录行为，当有用户登录后，这里将显示最近的登录活动"
+          compact
+        />
+      </template>
+    </MobileAdminList>
   </div>
 </template>
 
@@ -197,8 +204,12 @@
 import { ref, onMounted, computed, reactive } from 'vue'
 import { dashboardApi } from '@/api'
 import { useAuthStore } from '@/stores/auth'
-import { Grid, User, Management, OfficeBuilding, Monitor, Search, RefreshRight, Check, Close, Clock } from '@element-plus/icons-vue'
+import { User, Monitor, Search, RefreshRight, Check, Close, Clock } from '@element-plus/icons-vue'
 import EmptyState from '@/components/EmptyState.vue'
+import StatsCards from '@/components/dashboard/StatsCards.vue'
+import MobileAdminList from '@/components/mobile/MobileAdminList.vue'
+import MobileRecordCard from '@/components/mobile/MobileRecordCard.vue'
+import { useMobileInfinite } from '@/composables/useMobileInfinite'
 
 const authStore = useAuthStore()
 const userInfo = computed(() => authStore.userInfo)
@@ -228,6 +239,20 @@ const loginFilterForm = reactive({
 })
 const searchUsername = ref('')
 const searchIp = ref('')
+
+const loginFields = (row) => [
+  { key: 'username', label: '用户名', value: row.username },
+  { key: 'ip', label: '登录IP', value: row.ip_address },
+  { key: 'ua', label: '浏览器信息', value: row.user_agent },
+  { key: 'time', label: '登录时间', value: formatDate(row.created_at) },
+  {
+    key: 'status',
+    label: '状态',
+    value: row.status === 'success' ? '成功' : '失败',
+    tone: row.status === 'success' ? 'status-success' : '',
+  },
+  { key: 'reason', label: '失败原因', value: row.failure_reason || '—' },
+]
 
 // 获取统计数据
 const fetchStatistics = async () => {
@@ -297,6 +322,38 @@ const fetchRecentLogins = async (page = 1) => {
     loginLoading.value = false
   }
 }
+
+const fetchLoginPage = async (page) => {
+  const params = {
+    page,
+    page_size: pagination.value.pageSize,
+  }
+  if (searchUsername.value) params.username = searchUsername.value
+  if (searchIp.value) params.ip_address = searchIp.value
+  if (loginFilterForm.status) params.status = loginFilterForm.status
+  const response = await dashboardApi.getRecentLogins(params)
+  const data = response.data || {}
+  if (data.rows) {
+    pagination.value.total = data.total_records || 0
+    return data.rows
+  }
+  if (Array.isArray(data)) {
+    pagination.value.total = data.length
+    return data
+  }
+  return []
+}
+
+const {
+  items: mobileLogins,
+  loadingMore: loginLoadingMore,
+  finished: loginFinished,
+  loadMore: loadMoreLogins,
+} = useMobileInfinite(recentLogins, {
+  pageSize: () => pagination.value.pageSize,
+  total: () => pagination.value.total,
+  fetchPage: fetchLoginPage,
+})
 
 // 分页相关方法
 const handleSizeChange = (size) => {

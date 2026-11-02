@@ -1,5 +1,8 @@
 <template>
-  <div class="login-container">
+  <div
+    class="login-container"
+    :class="{ 'sso-portal-active': isLoggedIn && !isOAuth2Mode }"
+  >
     <div class="login-box sso-login-box" :class="`columns-${!isOAuth2Mode && isLoggedIn ? Math.min(Math.ceil(availableApps.length / 3), 4) : 1}`">
       <!-- SSO 头部 -->
       <div class="login-header" :class="{ 'has-logo': !!siteStore.systemLogo }">
@@ -810,16 +813,16 @@ async function handlePortalLogin() {
 
 /* 有logo时显示水印图（img 渲染，兼容 favicon 等 ico 格式） */
 .sso-app-logo {
-     position: absolute;
-    right: 10px;
-    top: 50%;
-    transform: translateY(-50%);
-    width: auto;
-    height: 38px;
-    object-fit: contain;
-    opacity: 0.08;
-    pointer-events: none;
-    z-index: 0;
+  object-fit: contain;
+  opacity: 0.5;
+  pointer-events: none;
+  z-index: 0;
+  width: auto;
+  height: 30px;
+  position: absolute;
+  top: 50%;
+  right: 34px;
+  transform: translateY(-50%);
 }
 
 .sso-app-card:hover {
@@ -935,5 +938,106 @@ async function handlePortalLogin() {
 .other-login {
   display: flex;
   justify-content: center;
+}
+
+/* 移动端：单列应用列表，在卡片内滚动 */
+@media (max-width: 768px) {
+  .login-container {
+    align-items: flex-start;
+    overflow-x: hidden;
+    overflow-y: auto;
+    padding: 12px;
+    min-height: 100dvh;
+  }
+
+  .sso-login-box,
+  .sso-login-box.columns-2,
+  .sso-login-box.columns-3,
+  .sso-login-box.columns-4 {
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+  }
+
+  /* 已登录门户：整页不滚动，仅应用列表区滚动 */
+  .login-container.sso-portal-active {
+    align-items: stretch;
+    height: 100dvh;
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  .login-container.sso-portal-active .sso-login-box,
+  .login-container.sso-portal-active .sso-login-box:hover {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    max-height: 100%;
+    margin: 0;
+    padding: 16px;
+    overflow: hidden;
+    transform: none;
+  }
+
+  .login-container.sso-portal-active .sso-portal-section {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    min-height: 0;
+  }
+
+  .login-container.sso-portal-active .sso-portal-header,
+  .login-container.sso-portal-active .el-divider--horizontal,
+  .login-container.sso-portal-active .sso-portal-title {
+    flex-shrink: 0;
+  }
+
+  .sso-portal-header {
+    flex-wrap: wrap;
+    row-gap: 8px;
+  }
+
+  .sso-user-info {
+    min-width: 0;
+    flex: 1;
+  }
+
+  .sso-user-detail {
+    min-width: 0;
+  }
+
+  .sso-username,
+  .sso-email {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .sso-header-actions {
+    margin-left: auto;
+    flex-shrink: 0;
+  }
+
+  .sso-app-list,
+  .sso-app-list.columns-2,
+  .sso-app-list.columns-3,
+  .sso-app-list.columns-4 {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    width: 100%;
+    min-width: 0;
+    min-height: 0;
+    max-height: none;
+    overflow-x: hidden;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .sso-app-card {
+    flex-shrink: 0;
+    min-height: 64px;
+  }
 }
 </style>
