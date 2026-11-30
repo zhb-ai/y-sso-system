@@ -23,6 +23,7 @@ from typing import List, Dict, Any, Optional
 
 from yweb.organization import BaseSyncService, ExternalSource, EmployeeStatus, SyncResult
 from yweb.log import get_logger
+from yweb.orm import transaction_manager as tm
 
 from .attrs import extract_id_card, normalize_mobile
 from .client import WechatWorkClient
@@ -1056,6 +1057,7 @@ class WechatWorkSyncService(BaseSyncService):
                 employee.primary_dept_id = primary_dept_id
                 employee.save(commit=True)
 
+    @tm.transactional()
     def _apply_department_leaders(self, org) -> None:
         """按企微 department_leader 写部门负责人。
 
@@ -1099,32 +1101,29 @@ class WechatWorkSyncService(BaseSyncService):
 
     def _save_department_leaders(self, dept, employee_ids: List[int]) -> None:
         """把某个部门的负责人写成 DepartmentLeader 关联，并更新主负责人。"""
-        existing_rels = self.dept_leader_model.query.filter(
-            self.dept_leader_model.dept_id == dept.id
-        ).all()
-        current = {row.employee_id: row for row in existing_rels}
+        leader_model = self.dept_leader_model
+        relations = leader_model.query.filter(leader_model.dept_id == dept.id)
+        current = {row.employee_id: row for row in relations.all()}
 
         for index, employee_id in enumerate(employee_ids):
             row = current.pop(employee_id, None)
             if row is None:
-                self.dept_leader_model(
+                leader_model(
                     dept_id=dept.id,
                     employee_id=employee_id,
                     sort_order=index,
-                ).save(commit=True)
+                ).save()
             elif getattr(row, "sort_order", None) != index:
                 row.sort_order = index
-                row.save(commit=True)
 
-        for row in current.values():
-            self.dept_leader_model.query.filter(
-                self.dept_leader_model.id == row.id
-            ).delete()
+        if current:
+            stale_ids = [row.id for row in current.values()]
+            relations.filter(leader_model.id.in_(stale_ids)).delete()
 
+        # 部门已由当前 Session 跟踪，直接修改字段可避免级联保存刚删除的关联。
         primary_leader_id = employee_ids[0] if employee_ids else None
         if getattr(dept, "primary_leader_id", None) != primary_leader_id:
             dept.primary_leader_id = primary_leader_id
-            dept.save(commit=True)
 
     def _external_dept_map(self, org) -> Dict[str, int]:
         """外部部门 ID → 本地部门 ID。"""

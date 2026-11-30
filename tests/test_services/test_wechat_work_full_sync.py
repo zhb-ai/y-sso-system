@@ -190,6 +190,30 @@ class TestWechatWorkFullSyncOrgInfo:
         assert [row.employee_id for row in rows] == [employees["wangwu"].id]
         assert org_models.Department.get(depts["2"].id).primary_leader_id == employees["wangwu"].id
 
+    def test_resync_clears_removed_leader_assignments(self, env):
+        """清空负责人及移除次要负责人后，关联和主负责人均已提交。"""
+        org_models, org, _engine = env
+        org_id = org.id
+        departments = _departments_with_leaders()
+        departments[2]["department_leader"] = ["zhangsan", "wangwu"]
+        client = FakeWechatClient(departments, _users_by_dept(_users()))
+        service = WechatWorkSyncService(client, org_models)
+        first_result = service.sync_from_external(org_id)
+        assert first_result.success, first_result.errors
+
+        departments[1]["department_leader"] = []
+        departments[2]["department_leader"] = ["zhangsan"]
+        result = service.sync_from_external(org_id)
+        assert result.success, result.errors
+
+        org_models.Department.query.session.rollback()
+        depts = _dept_by_ext_id(org_models)
+        employee_id = _employee_by_userid(org_models)["zhangsan"].id
+        assert depts["2"].primary_leader_id is None
+        assert depts["2"].department_leader_rels == []
+        assert depts["3"].primary_leader_id == employee_id
+        assert [row.employee_id for row in depts["3"].department_leader_rels] == [employee_id]
+
     def test_department_leader_falls_back_to_department_detail(self, env):
         """部门列表不返回负责人字段时，按部门详情补取。"""
         org_models, org, _engine = env
