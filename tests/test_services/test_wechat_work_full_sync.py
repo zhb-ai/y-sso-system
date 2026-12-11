@@ -16,12 +16,14 @@ class FakeWechatClient:
         self.departments = departments
         self.users_by_dept = users_by_dept
         self.detail_calls = []
+        self.member_calls = []
         self.leader_by_dept = {}
 
     def get_departments(self, dept_id=None):
         return [dict(dept) for dept in self.departments]
 
     def get_department_users(self, dept_id):
+        self.member_calls.append(dept_id)
         return [dict(user) for user in self.users_by_dept.get(int(dept_id), [])]
 
     def get_department_detail(self, dept_id):
@@ -143,6 +145,7 @@ class TestWechatWorkFullSyncOrgInfo:
         result = service.sync_from_external(org.id)
 
         assert result.success, result.errors
+        assert client.member_calls == [1, 2, 3, 4]
         depts = _dept_by_ext_id(org_models)
         employees = _employee_by_userid(org_models)
 
@@ -153,7 +156,9 @@ class TestWechatWorkFullSyncOrgInfo:
         rels = {}
         for rel in org_models.EmployeeDeptRel.query.all():
             rels.setdefault(rel.employee_id, set()).add(rel.dept_id)
-        assert rels[employees["zhangsan"].id] == {depts["2"].id, depts["3"].id}
+        assert rels[employees["zhangsan"].id] == {
+            depts["1"].id, depts["2"].id, depts["3"].id,
+        }
         assert rels[employees["wangwu"].id] == {depts["2"].id, depts["3"].id}
         assert rels[employees["lisi"].id] == {depts["2"].id}
 
@@ -168,6 +173,79 @@ class TestWechatWorkFullSyncOrgInfo:
         assert depts["2"].primary_leader_id == employees["lisi"].id
         assert depts["3"].primary_leader_id == employees["zhangsan"].id
         assert depts["4"].primary_leader_id is None
+
+    def test_resync_inserts_wechat_root_above_existing_subtree(self, env):
+        """旧数据只有直属部门，重新同步后保留部门 ID 并补全整棵子树的路径。"""
+        org_models, org, _engine = env
+        existing = org_models.Department(org_id=org.id, name="采购部", external_dept_id="2")
+        existing.save(commit=True)
+        existing.update_path_and_level()
+        child = org_models.Department(
+            org_id=org.id, name="采购组", external_dept_id="3", parent_id=existing.id,
+        )
+        child.save(commit=True)
+        child.update_path_and_level()
+        child.save(commit=True)
+        original_ids = (existing.id, child.id)
+        removed = org_models.Department(org_id=org.id, name="旧部门", external_dept_id="4")
+        removed.save(commit=True)
+
+        departments = [
+            {"id": 3, "name": "采购组", "parentid": 2},
+            {"id": 2, "name": "采购部", "parentid": "1"},
+            {"id": 1, "name": "洋帆", "parentid": "0"},
+        ]
+        root_member = {
+            "userid": "root-member", "name": "直属员工", "department": [1],
+            "main_department": 1,
+        }
+        client = FakeWechatClient(departments, {1: [root_member]})
+        service = WechatWorkSyncService(client, org_models)
+
+        result = service.sync_from_external(org.id)
+        assert result.success, result.errors
+        assert result.deleted_count == 1
+        depts = _dept_by_ext_id(org_models)
+        assert "4" not in depts
+        root = depts["1"]
+        root_id = root.id
+        assert root.name == "洋帆"
+        assert root.parent_id is None
+        assert root.external_parent_id is None
+        assert root.path == f"/{root_id}/"
+        assert root.level == 1
+        assert (depts["2"].id, depts["3"].id) == original_ids
+        assert depts["2"].parent_id == root_id
+        assert depts["2"].external_parent_id == "1"
+        assert depts["3"].parent_id == depts["2"].id
+        assert depts["3"].path == f"/{root_id}/{depts['2'].id}/{depts['3'].id}/"
+        assert depts["3"].level == 3
+        assert [dept.id for dept in root.get_descendants()] == list(original_ids)
+
+        employee = _employee_by_userid(org_models)["root-member"]
+        assert employee.primary_dept_id == root_id
+        assert [rel.dept_id for rel in org_models.EmployeeDeptRel.query.all()] == [root_id]
+
+        result = service.sync_from_external(org.id)
+        assert result.success, result.errors
+        assert result.created_count == 0
+        assert _dept_by_ext_id(org_models)["1"].id == root_id
+
+    def test_department_events_keep_root_as_parent(self, env):
+        org_models, org, _engine = env
+        service = WechatWorkSyncService(FakeWechatClient([], {}), org_models)
+        service.handle_create_department(org, {"Id": "1", "Name": "洋帆", "ParentId": "0"})
+        service.handle_create_department(org, {"Id": "2", "Name": "采购部", "ParentId": "1"})
+        service.handle_create_department(org, {"Id": "3", "Name": "采购组", "ParentId": "2"})
+        service.handle_update_department(org, {"Id": "3", "ParentId": "1"})
+
+        depts = _dept_by_ext_id(org_models)
+        root = depts["1"]
+        assert root.parent_id is None
+        assert depts["2"].parent_id == root.id
+        assert depts["3"].parent_id == root.id
+        assert depts["3"].external_parent_id == "1"
+        assert depts["3"].path == f"/{root.id}/{depts['3'].id}/"
 
     def test_resync_replaces_stale_department_leaders(self, env):
         """负责人变化后再次同步：旧负责人关联删除，主负责人跟着更新。"""
@@ -230,7 +308,7 @@ class TestWechatWorkFullSyncOrgInfo:
         result = service.sync_from_external(org.id)
 
         assert result.success, result.errors
-        assert client.detail_calls == [2, 3, 4]
+        assert client.detail_calls == [1, 2, 3, 4]
         depts = _dept_by_ext_id(org_models)
         assert depts["2"].primary_leader_id is not None
         assert org_models.DepartmentLeader.query.count() == 2

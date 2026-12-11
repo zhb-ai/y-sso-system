@@ -116,6 +116,9 @@ class DepartmentModel:
     def update_path_and_level(self):
         return None
 
+    def move_to_parent(self, parent_id):
+        self.parent_id = parent_id
+
     def save(self, commit=True):
         return self
 
@@ -123,6 +126,14 @@ class DepartmentModel:
         @staticmethod
         def filter(*args, **kwargs):
             return DepartmentModel.query
+
+        @staticmethod
+        def filter_by(org_id, external_dept_id):
+            dept = next((
+                row for row in SyncState.depts
+                if row.org_id == org_id and row.external_dept_id == external_dept_id
+            ), None)
+            return ChainQuery(first_row=dept)
 
         @staticmethod
         def all():
@@ -336,13 +347,15 @@ class TestSyncUserByUserid:
         self._allow_account(monkeypatch)
         service.client.get_user = lambda user_id: {
             **_member_detail(user_id, "李四"),
-            "department": [1, 2],
+            "department": [2, 1],
             "main_department": 2,
         }
-        seen = {}
+        calls = []
 
         def _get_department(dept_id):
-            seen["dept_id"] = dept_id
+            calls.append(dept_id)
+            if dept_id == 1:
+                return [{"id": 1, "name": "洋帆", "parentid": 0}]
             return [
                 {"id": 2, "name": "研发部", "parentid": 1, "order": 3},
                 {"id": 9, "name": "下级组", "parentid": 2, "order": 1},
@@ -352,16 +365,23 @@ class TestSyncUserByUserid:
 
         result = service.sync_user_by_userid(SimpleNamespace(id=1), "lisi")
 
-        assert seen["dept_id"] == 2
-        assert len(SyncState.depts) == 1
-        dept = SyncState.depts[0]
-        assert dept.external_dept_id == "2"
+        assert calls == [2, 1]
+        assert len(SyncState.depts) == 2
+        depts = {dept.external_dept_id: dept for dept in SyncState.depts}
+        root = depts["1"]
+        dept = depts["2"]
+        assert root.name == "洋帆"
+        assert root.parent_id is None
         assert dept.name == "研发部"
         assert dept.org_id == 1
-        assert len(SyncState.dept_rels) == 1
-        assert SyncState.dept_rels[0].employee_id == result["employee"].id
-        assert SyncState.dept_rels[0].dept_id == dept.id
-        assert SyncState.dept_rels[0].external_dept_id == "2"
+        assert dept.parent_id == root.id
+        assert {
+            (rel.employee_id, rel.dept_id, rel.external_dept_id)
+            for rel in SyncState.dept_rels
+        } == {
+            (result["employee"].id, root.id, "1"),
+            (result["employee"].id, dept.id, "2"),
+        }
         assert result["employee"].primary_dept_id == dept.id
         assert result["account_created"] is True
         assert result["username"] == "lisi"

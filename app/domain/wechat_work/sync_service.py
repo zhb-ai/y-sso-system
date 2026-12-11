@@ -18,6 +18,7 @@
 """
 
 import threading
+from collections import defaultdict, deque
 from datetime import datetime
 from typing import List, Dict, Any, Optional
 
@@ -37,8 +38,13 @@ from .hr_roster import (
 
 logger = get_logger()
 
-# 企业微信根部门 ID（固定值，等价于 Organization 本身）
 WECHAT_WORK_ROOT_DEPT_ID = "1"
+
+
+def _wechat_parent_id(value: Any) -> Optional[str]:
+    """企微用 parentid=0 表示没有父部门。"""
+    parent_id = str(value or "0")
+    return parent_id if parent_id != "0" else None
 
 
 def _wecom_member_absent(exc: BaseException) -> bool:
@@ -153,6 +159,25 @@ class WechatWorkSyncService(BaseSyncService):
             self._cached_employees = None
             lock.release()
 
+    def sync_departments(self, org) -> SyncResult:
+        """同步部门，并按最终父子关系更新完整路径。"""
+        result = super().sync_departments(org)
+        if not result.success:
+            return result
+
+        with tm.transaction():
+            # 基类先逐条设置父节点。根部门补齐后，已有下级也需要更新路径和层级。
+            children_by_parent = defaultdict(list)
+            for dept in self.dept_model.query.filter_by(org_id=org.id).all():
+                children_by_parent[dept.parent_id].append(dept)
+
+            pending = deque(children_by_parent[None])
+            while pending:
+                dept = pending.popleft()
+                dept.update_path_and_level()
+                pending.extend(children_by_parent.get(dept.id, ()))
+        return result
+
     def sync_hr_roster(self, org_id: int) -> List[str]:
         """拉取本组织全部企微成员的花名册并写入 employee.hr_roster。
 
@@ -212,8 +237,7 @@ class WechatWorkSyncService(BaseSyncService):
     def fetch_departments(self, org) -> List[Dict[str, Any]]:
         """从企微获取部门列表（支持缓存）
 
-        过滤掉企微根部门（ID=1），它等价于 Organization 本身。
-        企微 parentid=1 的部门映射为 YWeb 的根部门（parent_id=None）。
+        保留企微根部门及其直属部门的父子关系。
 
         缓存机制：全量同步时由 BaseSyncService 预拉取并缓存，
         避免 fetch_employees 内部重复调用。
@@ -226,25 +250,15 @@ class WechatWorkSyncService(BaseSyncService):
         result = []
 
         for d in raw_depts:
-            dept_id = str(d.get("id", ""))
-            parent_id = str(d.get("parentid", ""))
-
-            # 跳过根部门（等价于 Organization）
-            if dept_id == WECHAT_WORK_ROOT_DEPT_ID:
-                continue
-
             result.append({
-                "external_dept_id": dept_id,
-                "external_parent_id": (
-                    None if parent_id == WECHAT_WORK_ROOT_DEPT_ID
-                    else parent_id
-                ),
+                "external_dept_id": str(d.get("id", "")),
+                "external_parent_id": _wechat_parent_id(d.get("parentid")),
                 "name": d.get("name", ""),
                 "sort_order": d.get("order", 0),
                 "department_leader": self._department_leader_ids(d),
             })
 
-        logger.debug(f"获取企微部门: 共 {len(result)} 个（已过滤根部门）")
+        logger.debug(f"获取企微部门: 共 {len(result)} 个")
         return result
 
     def _department_leader_ids(self, raw: Dict[str, Any]) -> Optional[List[str]]:
@@ -300,8 +314,10 @@ class WechatWorkSyncService(BaseSyncService):
         # 收集所有需要遍历的部门 ID（包含根部门下的直属成员）
         # 使用缓存的部门数据避免重复调用 fetch_departments
         dept_ids = [WECHAT_WORK_ROOT_DEPT_ID]
-        external_depts = self._cached_departments or self.fetch_departments(org)
-        dept_ids.extend(d["external_dept_id"] for d in external_depts)
+        dept_ids.extend(
+            d["external_dept_id"] for d in self.fetch_departments(org)
+            if d["external_dept_id"] != WECHAT_WORK_ROOT_DEPT_ID
+        )
 
         for dept_id in dept_ids:
             try:
@@ -315,11 +331,7 @@ class WechatWorkSyncService(BaseSyncService):
                 if not uid:
                     continue
 
-                # 过滤该成员所属部门中的根部门
-                user_dept_ids = [
-                    str(d) for d in u.get("department", [])
-                    if str(d) != WECHAT_WORK_ROOT_DEPT_ID
-                ]
+                user_dept_ids = [str(d) for d in u.get("department", [])]
 
                 if uid not in all_users:
                     all_users[uid] = {
@@ -368,7 +380,6 @@ class WechatWorkSyncService(BaseSyncService):
             event_data: 事件数据（已解析的 XML 字典）
         """
         dept_id = str(event_data.get("Id", ""))
-        parent_id = str(event_data.get("ParentId", ""))
         name = event_data.get("Name", "")
         order = int(event_data.get("Order", 0))
 
@@ -376,17 +387,11 @@ class WechatWorkSyncService(BaseSyncService):
 
         data = {
             "external_dept_id": dept_id,
-            "external_parent_id": (
-                None if parent_id == WECHAT_WORK_ROOT_DEPT_ID
-                else parent_id
-            ),
+            "external_parent_id": _wechat_parent_id(event_data.get("ParentId")),
             "name": name,
             "sort_order": order,
         }
-        self._create_dept_from_external(org, data)
-
-        # 建立父子关系
-        self._update_single_dept_parent(org, data)
+        self._create_wechat_department(org, data)
 
     def handle_update_department(self, org, event_data: Dict[str, Any]):
         """处理部门更新事件"""
@@ -410,19 +415,8 @@ class WechatWorkSyncService(BaseSyncService):
 
         # 处理父部门变更
         if "ParentId" in event_data:
-            new_parent_id = str(event_data["ParentId"])
-            if new_parent_id == WECHAT_WORK_ROOT_DEPT_ID:
-                if dept.parent_id is not None:
-                    dept.parent_id = None
-                    dept.update_path_and_level()
-            else:
-                parent = self.dept_model.query.filter(
-                    self.dept_model.org_id == org.id,
-                    self.dept_model.external_dept_id == new_parent_id,
-                ).first()
-                if parent and dept.parent_id != parent.id:
-                    dept.parent_id = parent.id
-                    dept.update_path_and_level()
+            dept.external_parent_id = _wechat_parent_id(event_data["ParentId"])
+            self._update_single_dept_parent(org, dept)
 
         dept.save(commit=True)
 
@@ -714,10 +708,6 @@ class WechatWorkSyncService(BaseSyncService):
         fallback_name: str = "",
     ) -> Dict[str, Any]:
         """把企微成员详情转成员工同步字典。"""
-        dept_ids = [
-            str(d) for d in user_detail.get("department", [])
-            if str(d) != WECHAT_WORK_ROOT_DEPT_ID
-        ]
         return {
             "external_user_id": user_id,
             "name": user_detail.get("name", fallback_name),
@@ -729,7 +719,7 @@ class WechatWorkSyncService(BaseSyncService):
             "emp_no": user_detail.get("alias"),
             "position": user_detail.get("position"),
             "status": self._map_status(user_detail.get("status", 1)),
-            "department_ids": dept_ids,
+            "department_ids": [str(d) for d in user_detail.get("department", [])],
             "main_department": user_detail.get("main_department"),
             "enterprise_wechat_user_id": user_detail.get("userid", None),
         }
@@ -750,32 +740,33 @@ class WechatWorkSyncService(BaseSyncService):
         }
         return mapping.get(wechat_status, EmployeeStatus.ACTIVE.value)
 
-    def _update_single_dept_parent(self, org, data: Dict[str, Any]):
-        """建立单个部门的父子关系"""
-        ext_id = data.get("external_dept_id")
-        ext_parent_id = data.get("external_parent_id")
+    def _create_wechat_department(self, org, data: Dict[str, Any]):
+        dept = self._create_dept_from_external(org, data)
+        # 先用已分配的 ID 生成路径，移动子树时不能使用插入前的临时路径。
+        dept.update_path_and_level()
+        self._update_single_dept_parent(org, dept)
+        dept.save(commit=True)
+        return dept
 
-        dept = self.dept_model.query.filter(
-            self.dept_model.org_id == org.id,
-            self.dept_model.external_dept_id == ext_id,
-        ).first()
-
-        if not dept:
-            return
-
+    def _update_single_dept_parent(self, org, dept):
+        """按企微父部门建立父子关系，并维护子树路径。"""
+        ext_parent_id = dept.external_parent_id
+        parent_id = None
         if ext_parent_id:
-            parent = self.dept_model.query.filter(
-                self.dept_model.org_id == org.id,
-                self.dept_model.external_dept_id == ext_parent_id,
+            parent = self.dept_model.query.filter_by(
+                org_id=org.id, external_dept_id=ext_parent_id,
             ).first()
-            if parent and dept.parent_id != parent.id:
-                dept.parent_id = parent.id
+            if parent is None and ext_parent_id == WECHAT_WORK_ROOT_DEPT_ID:
+                parent = self._ensure_department_from_wechat(org, ext_parent_id)
+            if parent is None:
                 dept.update_path_and_level()
-                dept.save(commit=True)
-        elif dept.parent_id is not None:
-            dept.parent_id = None
+                return
+            parent_id = parent.id
+
+        if dept.parent_id != parent_id:
+            dept.move_to_parent(parent_id)
+        else:
             dept.update_path_and_level()
-            dept.save(commit=True)
 
     def _create_employee_from_external(self, org, data: Dict[str, Any]) -> Any:
         # 创建员工
@@ -865,8 +856,13 @@ class WechatWorkSyncService(BaseSyncService):
 
     def _ensure_department_from_wechat(self, org, external_dept_id: str):
         """本地没有该企微部门时，按部门详情补建。失败只记警告。"""
-        if not external_dept_id or external_dept_id == WECHAT_WORK_ROOT_DEPT_ID:
+        if not external_dept_id:
             return None
+        existing = self.dept_model.query.filter_by(
+            org_id=org.id, external_dept_id=external_dept_id,
+        ).first()
+        if existing is not None:
+            return existing
         try:
             dept_id = int(external_dept_id)
         except (TypeError, ValueError):
@@ -890,18 +886,14 @@ class WechatWorkSyncService(BaseSyncService):
                 f"external_dept_id={external_dept_id}"
             )
             return None
-        parent_id = str(raw.get("parentid", ""))
         data = {
             "external_dept_id": external_dept_id,
-            "external_parent_id": (
-                None if parent_id in ("", WECHAT_WORK_ROOT_DEPT_ID) else parent_id
-            ),
+            "external_parent_id": _wechat_parent_id(raw.get("parentid")),
             "name": raw.get("name") or external_dept_id,
             "sort_order": raw.get("order", 0),
         }
         try:
-            dept = self._create_dept_from_external(org, data)
-            self._update_single_dept_parent(org, data)
+            dept = self._create_wechat_department(org, data)
         except Exception as exc:
             logger.warning(
                 f"补建部门失败，写入本地部门失败，员工同步继续: "
