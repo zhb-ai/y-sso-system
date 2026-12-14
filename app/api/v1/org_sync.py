@@ -6,6 +6,8 @@
 部门树沿用已有 GET /api/v1/org/dept/tree，不再另建。
 
 端点：
+| POST | /org/sync/prepare | 按需从企微刷新组织通讯录 |
+| GET  | /org/sync/prepare | 查询刷新结果，成功后再读取部门和员工 |
 | GET  | /org/sync/employees              | 分页导出员工同步行（含任职部门与岗位） |
 | POST | /org/sync/employees/ensure       | 按企微 userid 返回一名员工同步行 |
 | POST | /org/sync/employees/refresh-from-wecom | 从企业微信拉取该账号并更新本系统员工后返回同步行 |
@@ -22,8 +24,22 @@ from yweb.response import ItemResponse, PageResponse, Resp
 from app.services.org_sync import (
     ensure_employee_for_sync,
     list_employees_for_sync,
+    org_refresh_completed,
+    prepare_org_sync,
+    start_org_refresh,
     refresh_employee_from_wecom,
 )
+
+
+class PrepareOrgSyncRequest(BaseModel):
+    org_id: int = Field(..., ge=1, description="绑定企业微信的组织 ID")
+    force_refresh: bool = Field(False, strict=True, description="为 true 时先从企业微信全量刷新通讯录")
+
+
+class PrepareOrgSyncData(DTO):
+    org_id: int = Field(..., description="组织 ID")
+    refreshed: bool = Field(..., description="本次是否已完成企业微信全量刷新")
+    job_id: Optional[str] = Field(None, description="后台任务编号，未请求刷新时为空")
 
 
 class SyncEmployeeDeptData(DTO):
@@ -135,6 +151,39 @@ def _sync_employee_kwargs(row) -> dict:
 def create_org_sync_router(org_models) -> APIRouter:
     """创建下游组织同步路由。"""
     router = APIRouter()
+
+    @router.post(
+        "/org/sync/prepare",
+        response_model=ItemResponse[PrepareOrgSyncData],
+        summary="下游同步前按需刷新企业微信通讯录",
+        description=(
+            "需要 organization:manage 权限。force_refresh 默认 false，仅读取组织配置。"
+            "传 true 时返回 job_id，使用 GET /org/sync/prepare 查询，确认 refreshed=true 后再读取部门和员工。"
+            "组织配置错误、同步冲突或刷新失败时返回 400，下游应停止本次同步。"
+        ),
+    )
+    def prepare_sync(body: PrepareOrgSyncRequest):
+        try:
+            if body.force_refresh:
+                job_id = start_org_refresh(org_models, body.org_id)
+                return Resp.OK(data=PrepareOrgSyncData(org_id=body.org_id, refreshed=False, job_id=job_id))
+            refreshed = prepare_org_sync(org_models, org_id=body.org_id)
+        except ValueError as exc:
+            return Resp.BadRequest(message=str(exc))
+        return Resp.OK(data=PrepareOrgSyncData(org_id=body.org_id, refreshed=refreshed))
+
+    @router.get(
+        "/org/sync/prepare",
+        response_model=ItemResponse[PrepareOrgSyncData],
+        summary="查询企业微信通讯录刷新结果",
+        description="需要 organization:manage。执行中 refreshed=false，成功后为 true。失败或任务不存在返回 400。",
+    )
+    def refresh_status(org_id: int = Query(..., ge=1), job_id: str = Query(..., min_length=1)):
+        try:
+            refreshed = org_refresh_completed(org_id, job_id)
+        except ValueError as exc:
+            return Resp.BadRequest(message=str(exc))
+        return Resp.OK(data=PrepareOrgSyncData(org_id=org_id, refreshed=refreshed, job_id=job_id))
 
     @router.get(
         "/org/sync/employees",

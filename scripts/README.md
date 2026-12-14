@@ -33,6 +33,10 @@ python scripts/<脚本名>.py --help
 
 效果与管理接口 `POST /api/v1/wechat-work/sync/manual` 相同。脚本直接调用同步服务，不请求 HTTP，因此不需要管理员 Token。
 
+HMind 手动同步也调用同一个全量同步方法，只处理配置的组织。下游账号需要 `organization:manage` 权限。先向 `POST /api/v1/org/sync/prepare` 提交 `{"org_id": 1, "force_refresh": true}`，再用 `GET /api/v1/org/sync/prepare?org_id=1&job_id=返回的任务编号` 查询。只有 `refreshed=true` 才能读取部门树和分页员工。省略 `force_refresh` 或传 `false` 只校验组织，不启动任务。
+
+同一组织正在执行的后台刷新会返回同一任务编号。读取部门成员失败、写入失败或同步冲突时，下游不能使用旧数据，查询返回 400。后台任务保存在当前服务进程中，重启后需要重新发起。脚本运行在独立进程，安排定时任务时请避开手动刷新。
+
 本脚本不拉取花名册。花名册仍用 `sync_hr_roster.py`。
 
 ```bash

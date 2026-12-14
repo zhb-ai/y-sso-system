@@ -357,3 +357,98 @@ class TestWechatWorkFullSyncOrgInfo:
         depts = _dept_by_ext_id(org_models)
         employees = _employee_by_userid(org_models)
         assert employees["wangwu"].primary_dept_id == depts["4"].id
+
+
+def test_downstream_refresh_commits_only_complete_directory(env, monkeypatch):
+    """下游只能读到已成功刷新的通讯录，失败不能留下已写入的部门或人员。"""
+    from app.services.org_sync import list_employees_for_sync, prepare_org_sync
+
+    models, org, _ = env
+    org_id = org.id
+    users = _users()
+    client = FakeWechatClient(_departments_with_leaders(), _users_by_dept(users))
+    monkeypatch.setattr("app.domain.wechat_work.client.WechatWorkClient.from_organization", lambda org: client)
+    assert prepare_org_sync(models, org_id=org_id, force_refresh=True)
+    assert client.member_calls == [1, 2, 3, 4]
+    assert _dept_by_ext_id(models)["2"].primary_leader_id == _employee_by_userid(models)["lisi"].id
+    users["lisi"].update(name="李四新", status=2)
+    client.departments[1]["department_leader"] = []
+    assert prepare_org_sync(models, org_id=org_id, force_refresh=True)
+    assert _dept_by_ext_id(models)["2"].primary_leader_id is None
+    rows = list_employees_for_sync(models, org_id=org_id).rows
+    assert len(rows) == 3
+    assert [(row.name, row.emp_status) for row in rows if row.enterprise_wechat_user_id == "lisi"] == [("李四新", 0)]
+
+    client.departments[1]["name"] = "未提交部门"
+    users["lisi"]["name"] = "未提交员工"
+    client.departments[1]["department_leader"] = ["missing"]
+    with pytest.raises(ValueError, match="刷新失败"):
+        prepare_org_sync(models, org_id=org_id, force_refresh=True)
+    models.Department.query.session.expire_all()
+    assert _dept_by_ext_id(models)["2"].name == "研发部"
+    assert _employee_by_userid(models)["lisi"].name == "李四新"
+
+    client.departments[1]["department_leader"] = []
+    client.users_by_dept = {}
+    with pytest.raises(ValueError, match="刷新失败"):
+        prepare_org_sync(models, org_id=org_id, force_refresh=True)
+    assert _employee_by_userid(models)["lisi"].name == "李四新"
+
+    def fail_members(dept_id):
+        raise ValueError("模拟部门成员读取失败")
+
+    monkeypatch.setattr(client, "get_department_users", fail_members)
+    with pytest.raises(ValueError, match="刷新失败"):
+        prepare_org_sync(models, org_id=org_id, force_refresh=True)
+    assert len(_employee_by_userid(models)) == 3
+
+
+def test_refresh_api_waits_for_commit_and_checks_permission(env, monkeypatch):
+    from types import SimpleNamespace
+    from threading import Event
+    from fastapi import Depends, FastAPI
+    from fastapi.testclient import TestClient
+    from app.api import dependencies
+    from app.api.v1.org_sync import create_org_sync_router
+    from app.services import org_sync
+
+    models, org, _ = env
+    org_id = org.id
+    user = SimpleNamespace(roles=[])
+    monkeypatch.setattr(dependencies, "auth", SimpleNamespace(get_current_user=lambda: user))
+    app = FastAPI()
+    app.include_router(create_org_sync_router(models), dependencies=[
+        Depends(dependencies.get_require_permission("organization:manage"))
+    ])
+    api = TestClient(app)
+    path = "/org/sync/prepare"
+    body = {"org_id": org_id, "force_refresh": True}
+    monkeypatch.setattr(org_sync, "_refresh_jobs", {})
+    assert api.post(path, json=body).status_code == 403
+    assert api.get(path, params={"org_id": org_id, "job_id": "missing"}).status_code == 403
+    assert not org_sync._refresh_jobs
+
+    user.has_role = lambda role: role == "admin"
+    wecom = FakeWechatClient(_departments_with_leaders(), _users_by_dept(_users()))
+    started, release = Event(), Event()
+
+    def connect(org):
+        started.set()
+        assert release.wait(10)
+        return wecom
+
+    monkeypatch.setattr("app.domain.wechat_work.client.WechatWorkClient.from_organization", connect)
+    try:
+        result = api.post(path, json=body)
+        assert result.status_code == 200, result.text
+        job_id = result.json()["data"]["job_id"]
+        params = {"org_id": org_id, "job_id": job_id}
+        assert started.wait(5)
+        assert api.get(path, params=params).json()["data"]["refreshed"] is False
+    finally:
+        release.set()
+    assert org_sync._refresh_jobs[job_id][1].result(timeout=10)
+    assert api.get(path, params=params).json()["data"]["refreshed"] is True
+    records = api.get("/org/sync/employees", params={"org_id": org_id}).json()["data"]
+    assert records["total_records"] == 3
+    assert {row["name"] for row in records["rows"]} == {"张三", "李四", "王五"}

@@ -22,6 +22,12 @@ def upgrade() -> None:
     inspector = sa.inspect(bind)
     if "bip_launch_record" in inspector.get_table_names():
         return
+    # MySQL 外键的整数宽度和 unsigned 属性必须与实际引用列一致。
+    application_id_type = next(
+        column["type"]
+        for column in inspector.get_columns("application")
+        if column["name"] == "id"
+    )
     op.create_table(
         "bip_launch_record",
         sa.Column("id", sa.Integer(), primary_key=True, autoincrement=True, comment="主键ID"),
@@ -31,7 +37,7 @@ def upgrade() -> None:
         sa.Column("ver", sa.Integer(), nullable=False, server_default="1", comment="版本号"),
         sa.Column(
             "application_id",
-            sa.Integer(),
+            application_id_type,
             sa.ForeignKey("application.id", ondelete="CASCADE"),
             nullable=False,
             comment="应用ID",

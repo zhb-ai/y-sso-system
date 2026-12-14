@@ -1,6 +1,6 @@
 """下游系统拉取组织员工快照，并按企微 userid 确保一名员工可同步。
 
-部门树沿用 GET /api/v1/org/dept/tree，本模块只组员工行：
+部门树沿用 GET /api/v1/org/dept/tree，本模块负责按需刷新通讯录并组装员工行：
 企微 userid、登录名、在离职、职位、全部任职部门（含 external_dept_id）。
 不包含身份证号，也不返回密码。
 按企微 userid 刷新时，先读企业微信该成员，再按读取结果更新本库员工。
@@ -8,10 +8,14 @@
 
 from __future__ import annotations
 
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
+from threading import Lock
+from uuid import uuid4
 from typing import Optional
 
-from yweb.orm import Page
+from yweb.log import get_logger
+from yweb.orm import Page, db_session_scope
 
 from app.services.employee_app import EmployeeAccountService
 
@@ -48,6 +52,74 @@ class EnsuredSyncEmployee:
 
     record: SyncEmployeeRecord
     existed: bool
+
+
+_refresh_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="wecom-refresh")
+_refresh_lock = Lock()
+_refresh_jobs: dict[str, tuple[int, Future]] = {}
+
+
+def _refresh_in_background(org_models, org_id: int) -> bool:
+    try:
+        with db_session_scope(request_id="wecom-refresh"):
+            return prepare_org_sync(org_models, org_id=org_id, force_refresh=True)
+    except Exception:
+        get_logger().exception("下游请求刷新企业微信通讯录失败 org_id=%s", org_id)
+        raise
+
+
+def start_org_refresh(org_models, org_id: int) -> str:
+    """同一组织正在刷新时复用任务，保留最近完成的任务供下游查询。"""
+    _wechat_org(org_models, org_id)
+    with _refresh_lock:
+        for key, (owner, job) in _refresh_jobs.items():
+            if owner == org_id and not job.done():
+                return key
+        completed = [key for key, (_, job) in _refresh_jobs.items() if job.done()]
+        for key in completed[:-16]:
+            del _refresh_jobs[key]
+        job_id = uuid4().hex
+        _refresh_jobs[job_id] = (org_id, _refresh_pool.submit(_refresh_in_background, org_models, org_id))
+        return job_id
+
+
+def org_refresh_completed(org_id: int, job_id: str) -> bool:
+    with _refresh_lock:
+        entry = _refresh_jobs.get(job_id)
+    if not entry or entry[0] != org_id:
+        raise ValueError("找不到该组织的刷新任务，请重新发起同步")
+    job = entry[1]
+    if not job.done():
+        return False
+    try:
+        return job.result()
+    except Exception as exc:
+        raise ValueError("企业微信通讯录刷新失败，请检查 SSO 同步日志") from exc
+
+
+def _wechat_org(org_models, org_id: int):
+    from yweb.organization import ExternalSource
+
+    org = org_models.Organization.get(org_id)
+    if org is None or org.external_source != ExternalSource.WECHAT_WORK.value:
+        raise ValueError("组织不存在或未绑定企业微信")
+    return org
+
+
+def prepare_org_sync(org_models, *, org_id: int, force_refresh: bool = False) -> bool:
+    """只在下游明确请求时刷新一次，避免分页读取重复触发同步。"""
+    from app.domain.wechat_work.client import WechatWorkClient
+    from app.domain.wechat_work.sync_service import WechatWorkSyncService
+
+    org = _wechat_org(org_models, org_id)
+    if not force_refresh:
+        return False
+
+    client = WechatWorkClient.from_organization(org)
+    result = WechatWorkSyncService(client, org_models).sync_from_external(org_id, strict=True)
+    if not result.success or result.errors:
+        raise ValueError("企业微信通讯录刷新未完成，请检查同步日志或稍后重试")
+    return True
 
 
 def list_employees_for_sync(

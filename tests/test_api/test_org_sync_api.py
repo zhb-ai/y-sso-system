@@ -499,3 +499,48 @@ class TestRefreshSyncEmployeeFromWecomApi:
             assert User.get(user.id).is_active is False
         finally:
             engine.dispose()
+
+
+def test_prepare_sync_requires_explicit_refresh_and_reports_errors(monkeypatch):
+    from concurrent.futures import Future
+    from unittest.mock import MagicMock
+    from yweb.organization import ExternalSource
+    from app.services import org_sync
+
+    models, engine = _setup()
+    try:
+        org = models.Organization(name="企微组织", code="prepare", is_active=True,
+                                  external_source=ExternalSource.WECHAT_WORK.value, external_corp_id="test")
+        org.add(True)
+        client = _client(models)
+        path = "/api/v1/org/sync/prepare"
+        data = {"org_id": org.id}
+        factory = MagicMock()
+        monkeypatch.setattr("app.domain.wechat_work.client.WechatWorkClient.from_organization", factory)
+        job = Future()
+        submit = MagicMock(return_value=job)
+        monkeypatch.setattr(org_sync, "_refresh_jobs", {})
+        monkeypatch.setattr(org_sync._refresh_pool, "submit", submit)
+        for body in (data, dict(data, force_refresh=False)):
+            assert client.post(path, json=body).json()["data"]["refreshed"] is False
+        assert client.post(path, json={"org_id": 999, "force_refresh": True}).status_code == 400
+        assert client.post(path, json=dict(data, force_refresh="true")).status_code == 422
+        factory.assert_not_called()
+        body = dict(data, force_refresh=True)
+        response = client.post(path, json=body)
+        assert response.status_code == 200, response.text
+        job_id = response.json()["data"]["job_id"]
+        assert job_id and client.post(path, json=body).json()["data"]["job_id"] == job_id
+        submit.assert_called_once_with(org_sync._refresh_in_background, models, org.id)
+        params = dict(data, job_id=job_id)
+        assert client.get(path, params=params).json()["data"]["refreshed"] is False
+        assert client.get(path, params=dict(params, org_id=99)).status_code == 400
+        job.set_result(True)
+        assert client.get(path, params=params).json()["data"]["refreshed"] is True
+        submit.return_value = Future()
+        failed = client.post(path, json=body).json()["data"]["job_id"]
+        assert failed != job_id
+        submit.return_value.set_exception(ValueError("模拟刷新失败"))
+        assert client.get(path, params=dict(data, job_id=failed)).status_code == 400
+    finally:
+        engine.dispose()

@@ -113,15 +113,17 @@ class WechatWorkSyncService(BaseSyncService):
             self.dept_leader_model = getattr(org_models, "DepartmentLeader", None)
 
         self.client = client
+        self._strict_refresh = False
         super().__init__()
 
     # ==================== 全量同步（带锁） ====================
 
-    def sync_from_external(self, org_id: int):
+    def sync_from_external(self, org_id: int, *, strict: bool = False):
         """全量同步（带锁保护 + 缓存管理）
 
         Args:
             org_id: 组织 ID
+            strict: 下游读取前要求完整刷新，写入失败时回滚
 
         Returns:
             SyncResult 同步结果
@@ -133,12 +135,21 @@ class WechatWorkSyncService(BaseSyncService):
             return result
 
         try:
+            self._strict_refresh = strict
             # 清理缓存（确保每次全量同步使用新鲜数据）
             self._cached_departments = None
             self._cached_employees = None
 
             logger.info(f"开始全量同步: org_id={org_id}")
-            result = super().sync_from_external(org_id)
+            if strict:
+                # 下游即将读取部门和员工，任一步失败均须回滚，提交后才释放组织锁。
+                with tm.transaction():
+                    result = super().sync_from_external(org_id)
+                    if not result.success or result.errors:
+                        logger.warning("企微通讯录刷新失败 org_id=%s errors=%s", org_id, result.errors)
+                        raise ValueError("企业微信通讯录刷新失败，请检查 SSO 同步日志")
+            else:
+                result = super().sync_from_external(org_id)
             if result.success:
                 logger.info(
                     f"全量同步完成: org_id={org_id}, "
@@ -154,6 +165,7 @@ class WechatWorkSyncService(BaseSyncService):
                 )
             return result
         finally:
+            self._strict_refresh = False
             # 确保缓存被清理
             self._cached_departments = None
             self._cached_employees = None
@@ -247,6 +259,8 @@ class WechatWorkSyncService(BaseSyncService):
             return self._cached_departments
 
         raw_depts = self.client.get_departments()
+        if self._strict_refresh and not raw_depts:
+            raise ValueError("企业微信未返回部门列表")
         result = []
 
         for d in raw_depts:
@@ -269,6 +283,8 @@ class WechatWorkSyncService(BaseSyncService):
         空列表表示该部门确实没有负责人。
         """
         if "department_leader" in raw:
+            if self._strict_refresh and not isinstance(raw["department_leader"], list):
+                raise ValueError("企业微信部门负责人名单格式异常")
             return self._clean_leader_ids(raw.get("department_leader"))
 
         dept_id = raw.get("id")
@@ -278,6 +294,8 @@ class WechatWorkSyncService(BaseSyncService):
         try:
             detail = get_detail(int(dept_id))
         except Exception as exc:
+            if self._strict_refresh:
+                raise
             logger.warning(
                 f"读取部门负责人失败，本次跳过该部门负责人: "
                 f"external_dept_id={dept_id}, error={exc}"
@@ -285,6 +303,8 @@ class WechatWorkSyncService(BaseSyncService):
             return None
         if not isinstance(detail, dict) or "department_leader" not in detail:
             return None
+        if self._strict_refresh and not isinstance(detail["department_leader"], list):
+            raise ValueError("企业微信部门负责人名单格式异常")
         return self._clean_leader_ids(detail.get("department_leader"))
 
     @staticmethod
@@ -323,11 +343,15 @@ class WechatWorkSyncService(BaseSyncService):
             try:
                 users = self.client.get_department_users(int(dept_id))
             except ValueError:
+                if self._strict_refresh:
+                    raise
                 logger.warning(f"获取部门成员失败，跳过: dept_id={dept_id}")
                 continue
 
             for u in users:
                 uid = str(u.get("userid", ""))
+                if self._strict_refresh and (not u.get("userid") or not isinstance(u.get("department"), list)):
+                    raise ValueError(f"企业微信成员或任职数据不完整，部门 {dept_id}")
                 if not uid:
                     continue
 
@@ -360,6 +384,8 @@ class WechatWorkSyncService(BaseSyncService):
                     if not all_users[uid].get("id_card"):
                         all_users[uid]["id_card"] = extract_id_card(u)
 
+        if self._strict_refresh and not all_users:
+            raise ValueError("企业微信未返回任何成员，不能核实离职范围")
         logger.debug(f"获取企微员工: 共 {len(all_users)} 人（已去重）")
         return list(all_users.values())
 
@@ -795,6 +821,7 @@ class WechatWorkSyncService(BaseSyncService):
         rel = self.emp_org_rel_model(
             employee_id=employee.id,
             org_id=org.id,
+            status=data.get('status', EmployeeStatus.ACTIVE.value),
             emp_no=data.get('emp_no'),
             position=data.get('position'),
             external_user_id=str(data.get('enterprise_wechat_user_id', '')),
@@ -830,6 +857,10 @@ class WechatWorkSyncService(BaseSyncService):
         
         employee.save(commit=True)
         
+        if self._cached_employees is not None and "status" in data:
+            rel.status = data["status"]
+            if rel.status == EmployeeStatus.RESIGNED.value:
+                self._on_employee_mark_resigned(employee, rel)
         rel.emp_no = data.get('emp_no', rel.emp_no)
         rel.position = data.get('position', rel.position)
         rel.enterprise_wechat_openid = employee.enterprise_wechat_openid
@@ -1087,6 +1118,8 @@ class WechatWorkSyncService(BaseSyncService):
             employee_ids: List[int] = []
             for userid in leader_userids:
                 employee_id = ext_to_employee_id.get(str(userid))
+                if self._strict_refresh and not employee_id:
+                    raise ValueError(f"部门 {dept.id} 的负责人缺少员工记录")
                 if employee_id and employee_id not in employee_ids:
                     employee_ids.append(employee_id)
             self._save_department_leaders(dept, employee_ids)
