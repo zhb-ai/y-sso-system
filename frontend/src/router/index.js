@@ -61,7 +61,7 @@ const privateRoutes = [
     path: '/',
     name: 'layout',
     component: () => import('@/layout/Layout.vue'),
-    redirect: '/dashboard',
+    redirect: '/sso/login',
     meta: { requiresAdmin: true },
     children: [
       {
